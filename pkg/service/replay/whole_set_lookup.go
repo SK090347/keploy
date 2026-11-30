@@ -235,6 +235,15 @@ func (idx *wholeSetMockIndex) otherOwnerOf(mockName, currentTest string) string 
 	return ""
 }
 
+func isHTTPOrHTTP2Protocol(protocol string) bool {
+	p := strings.TrimSpace(protocol)
+	return strings.EqualFold(p, "HTTP") ||
+		strings.EqualFold(p, string(models.HTTP)) ||
+		strings.EqualFold(p, "HTTP2") ||
+		strings.EqualFold(p, "HTTP/2") ||
+		strings.EqualFold(p, string(models.HTTP2))
+}
+
 // normalizeCallSignature normalizes a call summary such as
 // "POST http://auth.internal:8080/v3/oauth/token?x=1" or "POST /v3/oauth/token"
 // into ("POST", "/v3/oauth/token") for cross-set matching.
@@ -243,7 +252,7 @@ func normalizeCallSignature(protocol, summary string) (method, path string, ok b
 	if s == "" {
 		return "", "", false
 	}
-	if !strings.EqualFold(protocol, "HTTP") && !strings.EqualFold(protocol, string(models.HTTP)) {
+	if !isHTTPOrHTTP2Protocol(protocol) {
 		return strings.ToLower(strings.TrimSpace(protocol)), s, true
 	}
 	parts := strings.Fields(s)
@@ -264,6 +273,56 @@ func normalizeCallSignature(protocol, summary string) (method, path string, ok b
 		rawTarget = "/"
 	}
 	return method, rawTarget, true
+}
+
+func sanitizeDestinationHost(dest string) string {
+	s := strings.TrimSpace(dest)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Host != "" {
+			s = u.Host
+		}
+	}
+	if _, after, ok := strings.Cut(s, "@"); ok {
+		s = after
+	}
+	if idx := strings.IndexAny(s, "/?# "); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
+}
+
+// repeatedPollNextStep formats redaction-safe guidance pointing to a
+// Worker-mock rule (Kubernetes UI) or sessionCalls (keploy.yaml / CLI) with
+// the call's method, sanitized host, and PathShape (query stripped, root "/"
+// guarded).
+func repeatedPollNextStep(c models.UnmatchedCall) string {
+	if !isHTTPOrHTTP2Protocol(c.Protocol) {
+		return ""
+	}
+	method, rawPath, ok := normalizeCallSignature(c.Protocol, c.ActualSummary)
+	if !ok {
+		return ""
+	}
+	cleanPath, _, _ := strings.Cut(rawPath, ";")
+	shape := models.PathShape(cleanPath)
+	host := sanitizeDestinationHost(c.Destination)
+	if cleanPath == "" || cleanPath == "/" || shape == "" || shape == "/" {
+		if host != "" {
+			return fmt.Sprintf("If %s %s / is a repeated background poll or shared call, configure a narrow Worker-mock rule in the Kubernetes UI or a specific pathPrefix under sessionCalls in keploy.yaml (do not use \"/\" as a prefix).",
+				method, host)
+		}
+		return fmt.Sprintf("If %s / is a repeated background poll or shared call, configure a narrow Worker-mock rule in the Kubernetes UI or a specific pathPrefix under sessionCalls in keploy.yaml (do not use \"/\" as a prefix).",
+			method)
+	}
+	if host != "" {
+		return fmt.Sprintf("If %s %s %s is a repeated background poll or shared call recorded per-test, add a Worker-mock rule in the Kubernetes UI or declare it under sessionCalls in keploy.yaml (sessionCalls: [{host: %q, method: %q, pathPrefix: %q}]).",
+			method, host, shape, host, method, shape)
+	}
+	return fmt.Sprintf("If %s %s is a repeated background poll or shared call recorded per-test, add a Worker-mock rule in the Kubernetes UI or declare it under sessionCalls in keploy.yaml (method: %q, pathPrefix: %q).",
+		method, shape, method, shape)
 }
 
 // lookupCall searches the whole mock set for a recorded mock matching call
@@ -365,6 +424,19 @@ func (idx *wholeSetMockIndex) enrichCalls(calls []models.UnmatchedCall, currentT
 		if !c.CountsAgainstTest() {
 			continue
 		}
+		if c.Kind == models.MissExtraCall {
+			if !strings.Contains(c.NextSteps, "Worker-mock") {
+				if hint := repeatedPollNextStep(*c); hint != "" {
+					c.NextSteps = strings.TrimSpace(c.NextSteps + " " + hint)
+					if c.Whole != nil {
+						w := *c.Whole
+						w.NextStep = c.NextSteps
+						c.Whole = &w
+					}
+				}
+			}
+			continue
+		}
 		if idx.isOwnPayloadDiff(*c, currentTest) {
 			continue
 		}
@@ -376,6 +448,11 @@ func (idx *wholeSetMockIndex) enrichCalls(calls []models.UnmatchedCall, currentT
 			c.RecordedIn = recordedIn
 		}
 		c.NextSteps = formatWholeSetNextStep(c.NextSteps, mockName, recordedIn, outsideAnyTest, exactOwner)
+		if !strings.Contains(c.NextSteps, "Worker-mock") {
+			if hint := repeatedPollNextStep(*c); hint != "" {
+				c.NextSteps = strings.TrimSpace(c.NextSteps + " " + hint)
+			}
+		}
 		if c.Whole != nil {
 			w := *c.Whole
 			w.NextStep = c.NextSteps
@@ -502,11 +579,11 @@ func failedMismatchNextStep(failures []TestFailure) string {
 
 	switch {
 	case hasRecordedElsewhere && hasPayloadDrift:
-		return "Review the mismatch summary below: declare shared calls recorded in another test under sessionCalls in keploy.yaml, and add drifting dynamic fields as noise (test.globalNoise) or re-record the test-set with 'keploy record'."
+		return "Review the mismatch summary below: add a Worker-mock rule in the Kubernetes UI or declare shared calls recorded in another test under sessionCalls in keploy.yaml, and add drifting dynamic fields as noise (test.globalNoise) or re-record the test-set with 'keploy record'."
 	case hasRecordedElsewhere:
-		return "One or more unmatched calls were recorded in another test (see the summary below). If every test may make those calls (for example auth tokens or shared config reads), declare them under sessionCalls in keploy.yaml, or re-record the test-set with 'keploy record'."
+		return "One or more unmatched calls were recorded in another test (see the summary below). If every test may make those calls (for example auth tokens or shared config reads), add a Worker-mock rule in the Kubernetes UI or declare them under sessionCalls in keploy.yaml, or re-record the test-set with 'keploy record'."
 	case hasUnmatchedNoCandidate && !hasPayloadDrift:
-		return "One or more outgoing calls got no recorded answer (see the summary below). Declare shared calls (such as auth tokens or config reads) under sessionCalls in keploy.yaml, or re-record the test-set with 'keploy record'."
+		return "One or more outgoing calls got no recorded answer (see the summary below). Add a Worker-mock rule in the Kubernetes UI or declare shared calls (such as auth tokens or config reads) under sessionCalls in keploy.yaml, or re-record the test-set with 'keploy record'."
 	case hasPayloadDrift:
 		return "Add drifting dynamic fields as noise (test.globalNoise); if the request structure changed, re-record the test-set with 'keploy record'."
 	default:

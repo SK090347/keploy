@@ -159,8 +159,13 @@ type Proxy struct {
 
 	// recordedH2 is the stored set's recorded HTTP/2 destinations, seeded
 	// from the whole recording (SeedRecordedDestinations), for the ALPN a
-	// TLS client is offered while the app starts (replayTargetHasHTTP2Mock).
+	// TLS client is offered across the set (replayTargetHasHTTP2Mock).
 	recordedH2 recordedHTTP2
+	// recordedH1 is the stored set's recorded HTTP/1 destinations, seeded
+	// from the whole recording (SeedRecordedHTTP1Destinations), so an
+	// HTTP/1-only host on a port shared with HTTP/2 mocks stays on HTTP/1
+	// across every window of the set.
+	recordedH1 recordedHTTP1
 	// seededDests is the stored set's seeded recorded destinations, which
 	// every staging derives the MySQL ports from beside what it stages.
 	seededDests atomic.Pointer[[]*models.Mock]
@@ -1922,18 +1927,18 @@ func (p *Proxy) getMockManager() *MockManager {
 // load after it was built and carry a destination's h2 preference into a later
 // test-set where that destination is HTTP/1.1-only.
 func (p *Proxy) replayTargetHasHTTP2Mock(sniHost string, port uint32) bool {
-	m := p.getMockManager()
-	// While the app starts, before the set's first test, the stored set's
-	// recording, read whole when it was stored: a destination whose HTTP/2
-	// mocks are all inside tests is known then, before any of them is
-	// staged, as when a staging held the whole recording until the first
-	// test (before keploy #4819). From the first test on, what the manager
-	// serves decides, per window: its live trees, or under exact serving
-	// the open view, which holds the open test's own mocks
-	// (HasMocksByKind).
-	if (m == nil || !m.HasFirstTestFired()) && p.recordedH2.has(sniHost, port) {
+	// Decide from the stored set's whole HTTP/2 destination index across every
+	// phase of the set (before the first test, during any test window, between
+	// tests, and after the last test), falling back to live mocks for sets
+	// staged directly without a store seed.
+	if p.recordedH2.has(sniHost, port) {
 		return true
 	}
+	return p.replayLiveHasHTTP2Mock(sniHost, port)
+}
+
+func (p *Proxy) replayLiveHasHTTP2Mock(sniHost string, port uint32) bool {
+	m := p.getMockManager()
 	if m == nil {
 		return false
 	}
@@ -1951,28 +1956,35 @@ func (p *Proxy) replayTargetHasHTTP2Mock(sniHost string, port uint32) bool {
 // IP) whose CONNECT request named connectHost, or whose ClientHello named
 // serverName (SNI); "" when it named none.
 //
-// It differs from the decision made before the handshake (by the
-// connection's CONNECT host and port, else by its port alone) in two ways
-// only. A host the connection names that was recorded speaking HTTP/2 is
-// offered h2: recorded under that name (but for case and a trailing dot), or
-// under the connection's own IP. And a host it names that was recorded
-// speaking HTTP/1.1 only, at that port, is not: its recorded http/1.1 mocks
-// would never match an HTTP/2 request. Every other connection is decided as
-// before, so a client that names no host, or one the recording does not (its
-// requests carry another Host, as behind a load balancer), keeps the offer it
-// had.
+// Decision order for a named host:
+//  1. Live HTTP/2 mock for this host (or dstIP) in the open test/window -> h2.
+//  2. Live HTTP/1 mock for this host in the open test/window -> http/1.1
+//     (preserves a dual-protocol host whose open test recorded HTTP/1.1).
+//  3. Whole-set HTTP/2 destination index for this host (or dstIP) -> h2.
+//  4. Whole-set HTTP/1 destination index for this host -> http/1.1
+//     (keeps an HTTP/1-only host on HTTP/1 even when another host shares the
+//     same port over HTTP/2).
+//  5. Otherwise decide by connectHost+port against the whole-set HTTP/2 index
+//     and live HTTP/2 mocks (preserving port-level fallback when no host is
+//     known, while rejecting a known unrecorded CONNECT host).
 func (p *Proxy) replayOffersH2(connectHost, serverName string, dstIP net.IP, port uint32) bool {
 	host := connectHost
 	if host == "" {
 		host = serverName
 	}
-	switch {
-	case host == "":
-	case p.replayTargetHasHTTP2Mock(host, port),
-		dstIP != nil && p.replayTargetHasHTTP2Mock(dstIP.String(), port):
-		return true
-	case p.replayTargetHasHTTPMock(host, port):
-		return false
+	if host != "" {
+		if p.replayLiveHasHTTP2Mock(host, port) || (dstIP != nil && p.replayLiveHasHTTP2Mock(dstIP.String(), port)) {
+			return true
+		}
+		if p.replayTargetHasHTTPMock(host, port) {
+			return false
+		}
+		if p.recordedH2.has(host, port) || (dstIP != nil && p.recordedH2.has(dstIP.String(), port)) {
+			return true
+		}
+		if p.recordedH1.has(host, port) {
+			return false
+		}
 	}
 	return p.replayTargetHasHTTP2Mock(connectHost, port)
 }

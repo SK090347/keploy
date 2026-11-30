@@ -543,4 +543,64 @@ func TestWholeSetLookupSkipsOwnPayloadDiffAndNeverMislabelsOwnMockOutsideWindow(
 			t.Fatalf("AppTimeoutError must implement Timeout() bool == true")
 		}
 	})
+
+	t.Run("MissExtraCall on repeated per-test HTTP/2 poll suggests Worker-mock rule and sessionCalls with path shape", func(t *testing.T) {
+		for _, proven := range []string{"0", "1"} {
+			t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+				t.Setenv("KEPLOY_PROVEN", proven)
+				calls := []models.UnmatchedCall{{
+					Protocol:      "HTTP2",
+					ActualSummary: "GET /api/v1/buckets/12345/values?token=secret99",
+					Destination:   "user:pass@cfgsvc.internal:8443/ignored?x=1",
+					ClosestMock:   "mock-own",
+					Kind:          models.MissExtraCall,
+					Recorded:      1,
+					MatchPhase:    models.MatchPhaseNoMocks,
+					NextSteps:     "The test made one more call than recorded.",
+					Whole:         &models.WholeCall{NextStep: "The test made one more call than recorded."},
+				}}
+				idx.enrichCalls(calls, "tc-1")
+				got := calls[0].NextSteps
+				for _, want := range []string{
+					"Worker-mock rule",
+					"Kubernetes UI",
+					"sessionCalls",
+					"GET",
+					"cfgsvc.internal:8443",
+					"/api/v1/buckets/{}/values",
+				} {
+					if !strings.Contains(got, want) {
+						t.Fatalf("NextSteps = %q; want %q", got, want)
+					}
+				}
+				for _, leak := range []string{"secret99", "user:pass", "12345"} {
+					if strings.Contains(got, leak) {
+						t.Fatalf("NextSteps = %q; must not leak %q", got, leak)
+					}
+				}
+				if calls[0].Whole == nil || calls[0].Whole.NextStep != got {
+					t.Fatalf("Whole.NextStep = %v; want %q", calls[0].Whole, got)
+				}
+			})
+		}
+	})
+
+	t.Run("MissExtraCall on root path never emits root pathPrefix", func(t *testing.T) {
+		calls := []models.UnmatchedCall{{
+			Protocol:      "HTTP2",
+			ActualSummary: "GET /?secret=abc",
+			Destination:   "cfgsvc.internal:8443",
+			Kind:          models.MissExtraCall,
+			Recorded:      1,
+			MatchPhase:    models.MatchPhaseNoMocks,
+		}}
+		idx.enrichCalls(calls, "tc-1")
+		got := calls[0].NextSteps
+		if !strings.Contains(got, "Worker-mock rule") || !strings.Contains(got, "sessionCalls") || !strings.Contains(got, "cfgsvc.internal:8443") {
+			t.Fatalf("root path NextSteps = %q; want Worker-mock rule, sessionCalls, and host", got)
+		}
+		if strings.Contains(got, `pathPrefix: "/"`) || strings.Contains(got, "secret=abc") {
+			t.Fatalf("root path NextSteps = %q; must guard root pathPrefix and strip query", got)
+		}
+	})
 }

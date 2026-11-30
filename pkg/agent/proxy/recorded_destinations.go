@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"cmp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -78,6 +80,157 @@ func destinationKey(m *models.Mock) string {
 func defaultPortReached(m *models.Mock) (uint32, bool) {
 	port, ok := otherDependencyPort(m)
 	return port, ok && isMysqlPort(port, nil)
+}
+
+// http1DestinationKey identifies a recorded HTTP/1 destination (host and port)
+// so the replay ALPN decision knows which hosts spoke HTTP/1 across the whole
+// test set without changing destinationKey or DiskMocks.LoadDestinations.
+func http1DestinationKey(m *models.Mock) string {
+	if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+		return ""
+	}
+	authority, ok := m.RecordedDestination()
+	if !ok {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(authorityHost(authority), "."))
+	if host == "" {
+		return ""
+	}
+	pt := httpMockPort(authority, m.Spec.HTTPReq.URL)
+	return host + "\x00" + strconv.Itoa(pt)
+}
+
+// SelectRecordedDestinations returns, in recorded order, the earliest mock from
+// lists for each recorded destination (destinationKey) and, under the proven
+// switch, each port reached (reachedPortKey). Used to seed resident mock sets
+// alongside DiskMocks.LoadDestinations. Returns nil when none match.
+func SelectRecordedDestinations(lists ...[]*models.Mock) []*models.Mock {
+	proven := provenswitch.On()
+	firstByKey := map[string]*models.Mock{}
+	for _, list := range lists {
+		for _, m := range list {
+			if m == nil {
+				continue
+			}
+			keys := [2]string{destinationKey(m), ""}
+			n := 1
+			if proven {
+				keys[1] = reachedPortKey(m)
+				n = 2
+			}
+			reqTs := placeNano(m.Spec.ReqTimestampMock)
+			for i := 0; i < n; i++ {
+				k := keys[i]
+				if k == "" {
+					continue
+				}
+				if prev, ok := firstByKey[k]; !ok || reqTs < placeNano(prev.Spec.ReqTimestampMock) {
+					firstByKey[k] = m
+				}
+			}
+		}
+	}
+	return uniqueSortedMocks(firstByKey)
+}
+
+// SelectRecordedHTTP1Destinations returns, in recorded order, the earliest
+// HTTP/1 mock from lists for each HTTP/1 destination (http1DestinationKey).
+// Used to seed resident mock sets alongside DiskMocks.LoadHTTP1Destinations.
+// Returns nil when none match.
+func SelectRecordedHTTP1Destinations(lists ...[]*models.Mock) []*models.Mock {
+	firstByKey := map[string]*models.Mock{}
+	for _, list := range lists {
+		for _, m := range list {
+			k := http1DestinationKey(m)
+			if k == "" {
+				continue
+			}
+			reqTs := placeNano(m.Spec.ReqTimestampMock)
+			if prev, ok := firstByKey[k]; !ok || reqTs < placeNano(prev.Spec.ReqTimestampMock) {
+				firstByKey[k] = m
+			}
+		}
+	}
+	return uniqueSortedMocks(firstByKey)
+}
+
+func uniqueSortedMocks(byKey map[string]*models.Mock) []*models.Mock {
+	if len(byKey) == 0 {
+		return nil
+	}
+	seen := make(map[*models.Mock]struct{}, len(byKey))
+	out := make([]*models.Mock, 0, len(byKey))
+	for _, m := range byKey {
+		if _, dup := seen[m]; dup {
+			continue
+		}
+		seen[m] = struct{}{}
+		out = append(out, m)
+	}
+	slices.SortFunc(out, func(a, b *models.Mock) int {
+		if c := cmp.Compare(placeNano(a.Spec.ReqTimestampMock), placeNano(b.Spec.ReqTimestampMock)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
+// recordedH1 is one destination a recording reached speaking HTTP/1: its
+// recorded host (lower case, trailing dot trimmed) and port (0 when unknown).
+type recordedH1 struct {
+	host string
+	port int
+}
+
+// recordedHTTP1 holds the HTTP/1 destinations of the stored set's recording
+// (SeedRecordedHTTP1Destinations), replaced whole with each store.
+type recordedHTTP1 struct {
+	dests atomic.Pointer[[]recordedH1]
+}
+
+func (r *recordedHTTP1) seed(mocks []*models.Mock) {
+	var out []recordedH1
+	seen := map[recordedH1]struct{}{}
+	for _, mk := range mocks {
+		if mk == nil || mk.Kind != models.HTTP || mk.Spec.HTTPReq == nil {
+			continue
+		}
+		authority, ok := mk.RecordedDestination()
+		if !ok {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSuffix(authorityHost(authority), "."))
+		if host == "" {
+			continue
+		}
+		entry := recordedH1{host: host, port: httpMockPort(authority, mk.Spec.HTTPReq.URL)}
+		if _, dup := seen[entry]; dup {
+			continue
+		}
+		seen[entry] = struct{}{}
+		out = append(out, entry)
+	}
+	r.dests.Store(&out)
+}
+
+// has reports whether the stored set's recording reached host:port speaking
+// HTTP/1, by the rule httpMockCalled applies to staged HTTP/1 mocks.
+func (r *recordedHTTP1) has(host string, port uint32) bool {
+	if host == "" {
+		return false
+	}
+	d := r.dests.Load()
+	if d == nil {
+		return false
+	}
+	for _, h := range *d {
+		if sameHostName(h.host, host) && (h.port == 0 || int64(h.port) == int64(port)) {
+			return true
+		}
+	}
+	return false
 }
 
 // recordedH2 is one destination a recording reached speaking HTTP/2: its
@@ -166,6 +319,15 @@ func (p *Proxy) SeedRecordedDestinations(mocks []*models.Mock) {
 	} else {
 		recorded.seed(nil)
 	}
+}
+
+// SeedRecordedHTTP1Destinations tells the proxy the stored set's recorded
+// HTTP/1 destinations across the whole recording so an HTTP/1-only host on a
+// port shared with HTTP/2 mocks stays on HTTP/1 across every test window. Each
+// store's seed replaces the previous store's.
+// Satisfies the agent's optional RecordedHTTP1DestinationsSeeder.
+func (p *Proxy) SeedRecordedHTTP1Destinations(mocks []*models.Mock) {
+	p.recordedH1.seed(mocks)
 }
 
 // seededDestinations is the stored set's seeded recorded destinations

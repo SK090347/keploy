@@ -212,11 +212,12 @@ func TestSeededDestinationsAreKnownAtEveryStaging(t *testing.T) {
 }
 
 // A destination recorded speaking HTTP/2 is offered h2 while the app starts,
-// before any of its mocks is staged, and only then: from the set's first test
-// on, the live trees decide, per window, as they always did. Through the
-// replay's own calls, per set: Mock (the session, which reuses the manager
-// and resets it for the set) and the store's seed, in either order, then the
-// staging and a test. The next store's seed replaces the previous one.
+// before any of its mocks is staged, and across every test window of the set
+// (whole-set HTTP/2 destination index), while unrecorded hosts and ports stay
+// off h2. Through the replay's own calls, per set: Mock (the session, which
+// reuses the manager and resets it for the set) and the store's seed, in
+// either order, then the staging and a test. The next store's seed replaces
+// the previous one.
 func TestASeededHTTP2DestinationIsOfferedH2WhileTheAppStarts(t *testing.T) {
 	h2At := func(authority string, at int64) []*models.Mock {
 		return []*models.Mock{{Kind: models.HTTP2, Spec: models.MockSpec{
@@ -262,8 +263,11 @@ func TestASeededHTTP2DestinationIsOfferedH2WhileTheAppStarts(t *testing.T) {
 				if err := p.SetMocksWithWindow(ctx, nil, nil, set.test, set.test.Add(time.Second)); err != nil {
 					t.Fatal(err)
 				}
-				if p.replayTargetHasHTTP2Mock(set.host, 8443) {
-					t.Fatalf("set %d: in a test whose window holds no HTTP/2 mock of the destination, the seed still offered h2", i+1)
+				if !p.replayTargetHasHTTP2Mock(set.host, 8443) {
+					t.Fatalf("set %d: in a test whose window holds no HTTP/2 mock of the destination, the whole-set HTTP/2 index must still offer h2", i+1)
+				}
+				if p.replayTargetHasHTTP2Mock("other.example", 8443) || p.replayTargetHasHTTP2Mock(set.host, 9443) {
+					t.Fatalf("set %d: in a test window, another destination was wrongly offered h2", i+1)
 				}
 			}
 		})
@@ -271,12 +275,12 @@ func TestASeededHTTP2DestinationIsOfferedH2WhileTheAppStarts(t *testing.T) {
 }
 
 // Under exact serving (KEPLOY_PROVEN) a test's own mocks live only in the open
-// view, never in the staged trees. A TLS destination whose HTTP/2 mocks all
-// belong to tests, connected lazily during test-1, is offered h2 from the
-// view: the seed decides while the app starts, test-1's view once it opens.
-// A test whose view owns none of the destination's HTTP/2 mocks is not
-// offered h2, and a staged one the open view hides (the pool's, recorded
-// between tests) offers h2 only while the view shows it.
+// view, never in the staged trees. A TLS destination whose HTTP/2 mocks are
+// seeded from the whole set is offered h2 while the app starts, during test-1,
+// and during later tests whose own views hold no HTTP/2 mock of that host,
+// while unrecorded hosts and ports stay off h2. Without a seed, a staged one
+// the open view hides (the pool's, recorded between tests) offers h2 only
+// while the view shows it.
 func TestUnderExactServingTheOpenTestsHTTP2MocksOfferH2(t *testing.T) {
 	ctx := context.Background()
 	h2 := func(name string, at int64) *models.Mock {
@@ -312,8 +316,11 @@ func TestUnderExactServingTheOpenTestsHTTP2MocksOfferH2(t *testing.T) {
 			t.Fatal("another destination is offered h2")
 		}
 		mm.ServeExactTest("test-2", []*models.Mock{plain})
-		if p.replayTargetHasHTTP2Mock("api.example", 8443) {
-			t.Fatal("test-2 owns no HTTP/2 mock of the destination, and is offered h2")
+		if !p.replayTargetHasHTTP2Mock("api.example", 8443) {
+			t.Fatal("test-2 owns no HTTP/2 mock of api.example, and whole-set HTTP/2 index failed to keep offering h2")
+		}
+		if p.replayTargetHasHTTP2Mock("never-h2.example", 8443) || p.replayTargetHasHTTP2Mock("api.example", 9443) {
+			t.Fatal("an unrecorded host or port was wrongly offered h2 during test-2")
 		}
 	})
 	t.Run("a staged one the view hides", func(t *testing.T) {
@@ -411,4 +418,118 @@ func TestASeededDefaultPortDestinationDecidesItsReplay(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Replay ALPN decides h2 vs HTTP/1 from the set's whole destination index
+// across every phase (boot, unrelated test window, between tests, after the
+// last test) in both KEPLOY_PROVEN modes, without offering h2 to HTTP/1-only
+// hosts sharing the same port or hosts the set never spoke h2 with.
+func TestReplayALPNWholeSetH2AndHTTP1OnlyDestinations(t *testing.T) {
+	ctx := context.Background()
+	h2Mock := func(name, auth string, at int64) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.HTTP2,
+			Spec: models.MockSpec{
+				HTTP2Req:         &models.HTTP2Req{Scheme: "https", Authority: auth, Method: models.Method("GET"), URL: "/v1/config"},
+				ReqTimestampMock: time.Unix(at, 0).UTC(),
+				ResTimestampMock: time.Unix(at+1, 0).UTC(),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+		}
+	}
+	h1Mock := func(name, host, urlStr string, at int64) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: urlStr, Header: map[string]string{"Host": host}},
+				ReqTimestampMock: time.Unix(at, 0).UTC(),
+				ResTimestampMock: time.Unix(at+1, 0).UTC(),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+		}
+	}
+
+	eachSwitchState(t, func(t *testing.T) {
+		p := testProxy(t)
+		set1H2 := h2Mock("cfg-h2", "cfgsvc.internal:8443", 300)
+		set1H1SamePort := h1Mock("legacy-h1", "legacy.internal:8443", "https://legacy.internal:8443/health", 310)
+		set1DualH2 := h2Mock("dual-h2", "dual.internal:8443", 200)
+		set1DualH1 := h1Mock("dual-h1", "dual.internal:8443", "https://dual.internal:8443/v1/items", 320)
+
+		s, err := NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		for _, m := range []*models.Mock{set1H2, set1H1SamePort, set1DualH2, set1DualH1} {
+			if err := s.Add(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dests, err := s.LoadDestinations()
+		if err != nil {
+			t.Fatal(err)
+		}
+		h1Dests, err := s.LoadHTTP1Destinations()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.SeedRecordedDestinations(dests)
+		p.SeedRecordedHTTP1Destinations(h1Dests)
+		if err := p.Mock(ctx, models.OutgoingOptions{}); err != nil {
+			t.Fatalf("Mock: %v", err)
+		}
+
+		// Phase 1: before test 1 (boot).
+		if err := p.SetMocksWithWindow(ctx, nil, nil, models.BaseTime, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if !p.replayOffersH2("", "cfgsvc.internal", nil, 8443) {
+			t.Fatal("boot: host recorded speaking h2 inside a later test must be offered h2")
+		}
+		if p.replayOffersH2("", "legacy.internal", nil, 8443) {
+			t.Fatal("boot: HTTP/1-only host sharing port 8443 with an h2 host must stay HTTP/1")
+		}
+		if p.replayOffersH2("never-h2.internal", "never-h2.internal", nil, 8443) {
+			t.Fatal("boot: unrecorded CONNECT host must not be offered h2")
+		}
+		if p.replayOffersH2("", "cfgsvc.internal", nil, 9443) {
+			t.Fatal("boot: wrong port on an h2 host must not be offered h2")
+		}
+
+		// Phase 2: during test 1 (no cfgsvc mocks in test 1's window).
+		if err := p.SetMocksWithWindow(ctx, []*models.Mock{set1DualH1}, nil, time.Unix(315, 0).UTC(), time.Unix(325, 0).UTC()); err != nil {
+			t.Fatal(err)
+		}
+		if !p.replayOffersH2("", "cfgsvc.internal", nil, 8443) {
+			t.Fatal("in test 1: cfgsvc.internal recorded speaking h2 in the set must still be offered h2")
+		}
+		if p.replayOffersH2("", "legacy.internal", nil, 8443) {
+			t.Fatal("in test 1: HTTP/1-only host legacy.internal on port 8443 must stay HTTP/1")
+		}
+		if p.replayOffersH2("", "dual.internal", nil, 8443) {
+			t.Fatal("in test 1: dual-protocol host whose open test owns an HTTP/1 mock must stay HTTP/1")
+		}
+
+		// Phase 3: after the last test (empty window / between tests).
+		if err := p.SetMocksWithWindow(ctx, nil, nil, time.Unix(900, 0).UTC(), time.Unix(910, 0).UTC()); err != nil {
+			t.Fatal(err)
+		}
+		if !p.replayOffersH2("", "cfgsvc.internal", nil, 8443) {
+			t.Fatal("after last test: cfgsvc.internal must still be offered h2 from whole-set index")
+		}
+		if p.replayOffersH2("", "legacy.internal", nil, 8443) {
+			t.Fatal("after last test: HTTP/1-only host legacy.internal must stay HTTP/1")
+		}
+
+		// Phase 4: next test set replaces the index (cfgsvc is now HTTP/1-only).
+		set2H1 := h1Mock("cfg-h1", "cfgsvc.internal:8443", "https://cfgsvc.internal:8443/v1/config", 1000)
+		p.SeedRecordedDestinations(SelectRecordedDestinations([]*models.Mock{set2H1}))
+		p.SeedRecordedHTTP1Destinations(SelectRecordedHTTP1Destinations([]*models.Mock{set2H1}))
+		if p.replayOffersH2("", "cfgsvc.internal", nil, 8443) {
+			t.Fatal("next set: HTTP/1-only host cfgsvc.internal inherited stale h2 from previous set")
+		}
+	})
 }

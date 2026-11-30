@@ -736,3 +736,155 @@ func TestEveryMockKeepsItsPlaceInTheSetWhicheverTierHoldsIt(t *testing.T) {
 		})
 	}
 }
+
+// Resident mock stores (no on-disk store) seed BOTH recorded HTTP/2 and HTTP/1
+// destinations onto the proxy when published, and an empty store clears them.
+func TestResidentStoreSeedsH2AndHTTP1Destinations(t *testing.T) {
+	for _, proven := range []string{"0", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", proven)
+			h2 := &models.Mock{
+				Name: "in-test-h2",
+				Kind: models.HTTP2,
+				Spec: models.MockSpec{
+					HTTP2Req:         &models.HTTP2Req{Scheme: "https", Authority: "cfgsvc.internal:8443", Method: models.Method("GET"), URL: "/buckets"},
+					ReqTimestampMock: stageT0.Add(5 * time.Second),
+					ResTimestampMock: stageT0.Add(6 * time.Second),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+			}
+			h1 := &models.Mock{
+				Name: "in-test-h1",
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "https://legacy.internal:8443/status", Header: map[string]string{"Host": "legacy.internal:8443"}},
+					ReqTimestampMock: stageT0.Add(7 * time.Second),
+					ResTimestampMock: stageT0.Add(8 * time.Second),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+			}
+			p := &h1AwareDestinationsProxy{}
+			a := &Agent{logger: zap.NewNop(), Proxy: p}
+			a.finalizeClientMocks(context.Background(), &ClientMockStorage{filtered: []*models.Mock{h2, h1}})
+			wantDest := [][]string{{"in-test-h2"}}
+			if proven == "1" {
+				// Under KEPLOY_PROVEN=1, reachedPortKey also records the first mock
+				// reaching each port alongside destinationKey.
+				wantDest = [][]string{{"in-test-h1", "in-test-h2"}}
+			}
+			if !reflect.DeepEqual(p.seeded, wantDest) {
+				t.Fatalf("seeded destinations = %v; want %v", p.seeded, wantDest)
+			}
+			if want := [][]string{{"in-test-h1"}}; !reflect.DeepEqual(p.seededH1, want) {
+				t.Fatalf("seeded HTTP/1 destinations = %v; want %v", p.seededH1, want)
+			}
+			a.finalizeClientMocks(context.Background(), &ClientMockStorage{})
+			wantAfterEmpty := append(append([][]string(nil), wantDest...), nil)
+			if !reflect.DeepEqual(p.seeded, wantAfterEmpty) {
+				t.Fatalf("seeded destinations after empty store = %v; want %v", p.seeded, wantAfterEmpty)
+			}
+			if want := [][]string{{"in-test-h1"}, nil}; !reflect.DeepEqual(p.seededH1, want) {
+				t.Fatalf("seeded HTTP/1 destinations after empty store = %v; want %v", p.seededH1, want)
+			}
+		})
+	}
+}
+
+type h1AwareDestinationsProxy struct {
+	destinationsProxy
+	seededH1 [][]string
+}
+
+func (p *h1AwareDestinationsProxy) SeedRecordedHTTP1Destinations(mocks []*models.Mock) {
+	p.seededH1 = append(p.seededH1, sortedNames(namesOf(mocks)))
+}
+
+// Initial staging on a resident store (no DiskMocks) applies the same
+// FirstRecordedTestStart cutoff as the on-disk path: pre-cutoff boot reads are
+// staged into the startup tier, while post-cutoff per-test mocks stay out.
+// Mapped test windows also preserve pre-cutoff boot reads in the startup tier
+// on every test without pulling in other tests' post-cutoff mocks.
+func TestBootTimeReadsStayInStartupTierAndExcludePostCutoffMocks(t *testing.T) {
+	for _, proven := range []string{"0", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", proven)
+			t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "1")
+			boot1 := stageMock("boot-cfg", "/api/v1/buckets", stageT0.Add(-20*time.Second))
+			boot2 := stageMock("boot-flags", "/api/v1/flags", stageT0.Add(-5*time.Second))
+			own1 := stageMock("test1-order", "/orders/1", stageT0.Add(time.Second))
+			own2 := stageMock("test2-order", "/orders/2", stageT0.Add(time.Minute))
+
+			// 1. Resident store (disk == nil): initial staging keeps only boot mocks.
+			mmRes := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mmRes.Close)
+			mmRes.ResetForReplaySession()
+			aRes := &Agent{logger: zap.NewNop(), Proxy: &mgrProxy{mm: mmRes}}
+			aRes.finalizeClientMocks(context.Background(), &ClientMockStorage{
+				filtered: []*models.Mock{boot1, boot2, own1, own2},
+			})
+			if err := aRes.UpdateMockParams(context.Background(), models.MockFilterParams{
+				AfterTime:              models.BaseTime,
+				BeforeTime:             stageT0.Add(2 * time.Hour),
+				FirstRecordedTestStart: stageT0,
+				StrictMockWindow:       true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			startup, err := mmRes.GetStartupMocks()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := sortedNames(namesOf(startup)), []string{"boot-cfg", "boot-flags"}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("resident initial staging startup tier = %v; want %v (post-cutoff mocks must stay out)", got, want)
+			}
+			// Boot-time mocks stay available on repeated reads before test 1.
+			for read := 1; read <= 3; read++ {
+				gotAgain, err := mmRes.GetStartupMocks()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, want := sortedNames(namesOf(gotAgain)), []string{"boot-cfg", "boot-flags"}; !reflect.DeepEqual(got, want) {
+					t.Fatalf("boot read %d startup tier = %v; want %v", read, got, want)
+				}
+			}
+
+			// 2. Disk-backed store: mapped test windows keep boot mocks in startup
+			// and keep other tests' post-cutoff mocks out.
+			mmDisk := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mmDisk.Close)
+			mmDisk.ResetForReplaySession()
+			aDisk := diskAgent(t, &mgrProxy{mm: mmDisk}, boot1, boot2, own1, own2)
+			if err := aDisk.UpdateMockParams(context.Background(), models.MockFilterParams{
+				AfterTime:              models.BaseTime,
+				BeforeTime:             stageT0.Add(2 * time.Hour),
+				FirstRecordedTestStart: stageT0,
+				StrictMockWindow:       true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := aDisk.UpdateMockParams(context.Background(), models.MockFilterParams{
+				AfterTime:        stageT0,
+				BeforeTime:       stageT0.Add(5 * time.Second),
+				UseMappingBased:  true,
+				MockMapping:      []string{"test1-order"},
+				StrictMockWindow: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			gotStartup, err := mmDisk.GetStartupMocks()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := sortedNames(namesOf(gotStartup)), []string{"boot-cfg", "boot-flags"}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("mapped test-1 startup tier = %v; want %v", got, want)
+			}
+			gotFiltered, err := mmDisk.GetFilteredMocks()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := sortedNames(namesOf(gotFiltered)), []string{"test1-order"}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("mapped test-1 per-test tier = %v; want %v", got, want)
+			}
+		})
+	}
+}
